@@ -1,7 +1,3 @@
-
-
-
-
 # **CONTINUUM ARMBOT**
 
 ## **Multi-Mode Tendon-Driven Continuum Robotic Arm**
@@ -10,7 +6,7 @@
 
 **Team Members:** Dharmesh, Harsha, Jnanesh, Suhas
 
-<br />
+---
 
 ## **OBJECTIVE**
 
@@ -18,7 +14,7 @@ The Continuum ArmBot is a 2-DoF soft continuum robotic arm designed using an ant
 
 The system is controlled through an ESP32-based embedded architecture supporting local IMU control, wireless smartphone control and Bluetooth-based pose sequencing.
 
-<br />
+---
 
 ## **CORE ADVANTAGES**
 
@@ -28,11 +24,7 @@ The system is controlled through an ESP32-based embedded architecture supporting
 - Multiple control modes.
 - Low-cost hardware and simple mechanical construction.
 
-<br />
-
 ---
-
-<br />
 
 ## **1. SYSTEM ARCHITECTURE AND HARDWARE**
 
@@ -42,7 +34,19 @@ The central elastic spring provides structural support and allows the arm to ret
 
 The four tendons are positioned at 90-degree intervals around the central backbone. Two opposing tendon pairs enable bending in different directions while maintaining balanced tension.
 
-**Components:**
+### **Components**
+
+| Sl. No. | Component | Quantity | Function |
+|:---:|---|:---:|---|
+| 1 | ESP32 NodeMCU | 1 | Main controller with Wi-Fi and Bluetooth |
+| 2 | PCA9685 PWM Driver | 1 | Generates PWM signals for servo control |
+| 3 | MG995 Metal Gear Servo | 4 | Pulls tendons to produce bending motion |
+| 4 | MPU6050 IMU Sensor | 1 | Measures orientation using accelerometer and gyroscope |
+| 5 | Central Elastic Spring | 1 | Provides flexible backbone and passive restoration |
+| 6 | Tendon Wires | 4 | Transmit servo motion to the robotic segments |
+| 7 | Servo Pulleys | 4 | Convert servo rotation into tendon displacement |
+| 8 | Android Smartphone | 1 | Provides wireless orientation input |
+
 ![](https://raw.githubusercontent.com/TR33SS/pr/main/image.png)
 
 ---
@@ -50,8 +54,6 @@ The four tendons are positioned at 90-degree intervals around the central backbo
 ![](https://raw.githubusercontent.com/TR33SS/pr/main/IMG-20261222-WA0002.jpg)
 
 *Four-tendon arrangement and mechanical construction of the Continuum ArmBot.*
-
-<br />
 
 ---
 
@@ -75,21 +77,19 @@ Each servo winds a pulley of radius 0.018 m. The calculated tendon displacement 
 
 The available servo travel limits the maximum bending angle to approximately 47.6 degrees.
 
-<br />
-
 ---
 
 ## **3. FIRMWARE AND OPERATING MODES**
 
 The embedded firmware is developed in C++ using the Arduino framework for the ESP32. It supports three operating modes.
 
-**MODE 1: Local IMU Control**
+### **MODE 1: Local IMU Control**
 
 The MPU6050 sensor measures orientation through its accelerometer and gyroscope. A complementary filter with α = 0.98 combines the sensor readings to provide stable tilt measurements.
 
 The robotic arm bends according to the detected sensor orientation.
 
-**MODE 2: Smartphone-Based Wi-Fi Control**
+### **MODE 2: Smartphone-Based Wi-Fi Control**
 
 An Android smartphone acts as the wireless control interface. A Python script running in Termux accesses the phone's rotation-vector sensor and extracts quaternion orientation values.
 
@@ -99,7 +99,7 @@ These values are transmitted through UDP communication over the local Wi-Fi netw
 
 *Smartphone application used for orientation and coordinate acquisition.*
 
-**MODE 3: Bluetooth Pose Sequencing**
+### **MODE 3: Bluetooth Pose Sequencing**
 
 The ESP32 appears as `ESP32_Servo` over Bluetooth. Pre-programmed movements can be triggered using commands such as:
 
@@ -109,17 +109,11 @@ The ESP32 appears as `ESP32_Servo` over Bluetooth. Pre-programmed movements can 
 
 All operating modes share a common motion-smoothing pipeline consisting of deadband filtering, low-pass filtering and slew-rate limiting. Servo output operates at 50 Hz.
 
-<br />
-
-**ESP32 FIRMWARE SOURCE CODE**
+### **ESP32 FIRMWARE SOURCE CODE**
 
 [SOURCE CODE](https://github.com/TR33SS/pr/blob/main/ino)
 
-<br />
-
 ---
-
-<br />
 
 ## **4. ANDROID TERMUX COMMUNICATION BRIDGE**
 
@@ -129,15 +123,11 @@ A Python script accesses the smartphone's hardware-fused rotation-vector sensor 
 
 The bridge provides the orientation input used by the Blender digital twin and the wireless control architecture.
 
-**TERMUX PYTHON BRIDGE – SOURCE CODE**
+### **TERMUX PYTHON BRIDGE – SOURCE CODE**
 
 [SOURCE CODE](https://github.com/TR33SS/pr/blob/main/termux_bridge)
 
-<br />
-
 ---
-
-<br />
 
 ## **5. BLENDER DIGITAL TWIN**
 
@@ -158,53 +148,44 @@ The digital twin helps in:
 
 *Blender 5.2.3 digital twin model of the Continuum ArmBot.*
 
-**BLENDER PYTHON IMPLEMENTATION – SOURCE CODE**
+### **BLENDER PYTHON IMPLEMENTATION – SOURCE CODE**
 
 [SOURCE CODE](https://github.com/TR33SS/pr/blob/main/BLE)
 
-<br />
-
 ---
-
-<br />
 
 ## **6. SIMULATION AND HARDWARE TESTING**
 
 The project was validated through virtual simulation and physical hardware testing.
 
-**Blender Simulation:**
+### **Blender Simulation**
 
 The digital twin was used to verify the bending direction, test the kinematic calculations and observe the robotic arm's response to smartphone orientation input.
 
-**Hardware Testing:**
+### **Hardware Testing**
 
 Wokwi was used for preliminary firmware testing before working with the physical hardware. Bench testing was performed to tune the filtering and motion-control parameters.
 
-**OBSERVED RESULTS:**
+### **OBSERVED RESULTS**
 
 - Response latency under 50 ms over local Wi-Fi.
 - Smooth and stable robotic movement.
 - Successful operation through multiple control modes.
 - Passive return towards the neutral position using the spring backbone.
 
-<br />
-
 ---
-
-<br />
 
 ## **7. PROJECT DEMONSTRATION**
 
 The following video demonstrates the Continuum ArmBot, its mechanical construction, control architecture and different operating modes.
 
-**YOUTUBE DEMONSTRATION VIDEO**
+### **YOUTUBE DEMONSTRATION VIDEO**
 
-<iframe height="798" src="https://www.youtube.com/embed/jpHveCQqewg"></iframe>
-<br />
+[![Continuum ArmBot Demonstration](https://img.youtube.com/vi/jpHveCQqewg/hqdefault.jpg)](https://www.youtube.com/watch?v=jpHveCQqewg)
+
+[**WATCH PROJECT DEMONSTRATION ON YOUTUBE**](https://www.youtube.com/watch?v=jpHveCQqewg)
 
 ---
-
-<br />
 
 ## **8. CONCLUSION**
 
@@ -214,11 +195,7 @@ By integrating ESP32 embedded control, smartphone-based orientation sensing, wir
 
 The combination of physical prototyping and virtual simulation enables the testing and validation of the robotic arm's kinematic behaviour and control architecture.
 
-<br />
-
 ---
-
-<br />
 
 ## **TEAM MEMBERS**
 
@@ -227,18 +204,13 @@ The combination of physical prototyping and virtual simulation enables the testi
 - Jnanesh
 - Suhas
 
-<br />
-
 ---
 
+# **THANK YOU!**
 
+**CONTINUUM ARMBOT**
 
-```
-                                                                                           THANK YOU!
-
-```
-
-
-
-
+MARVEL – UVCE  
+University Visvesvaraya College of Engineering  
+K. R. Circle, Bengaluru – 560001
 
