@@ -1,0 +1,606 @@
+BLENDER SCRIPT
+
+	"""
+arm.py - ONE file for the whole project: tendon-driven continuum arm sim steered by your Android phone.
+
+It detects where it is running:
+
+  * In TERMUX on the phone  ->  asks for your computer's IP, then streams the phone's fused
+        rotation-vector quaternion (falls back to the accelerometer if the phone has none).
+        pkg install python termux-api      (+ the Termux:API app; first time only)
+        python arm.py                      (or:  python arm.py )
+
+  * In BLENDER on the computer  ->  builds the scene (table, domed arm, 4 strings, 4 servos),
+        listens for the phone on UDP :5005 and bends the arm.
+        Scripting tab -> Open arm.py -> Run Script (Alt+P), then N-panel -> "Arm" tab
+        (Zero button re-sets neutral, Demo moves the arm with no phone).
+
+THE MODEL (constant-curvature tendon arm)
+  Phone tilt -> bend direction theta and total bend phi.  Tendon i (radius d, azimuth a_i):
+        dL_i = -d * phi * cos(theta - a_i)        (inside string shortens, outside lengthens)
+  A servo winding a pulley of radius r turns  angle_i = -dL_i / r.
+"""
+import sys, os, re, json, math, socket, subprocess, shutil, struct, threading, time
+try:
+    import bpy
+except ImportError:                      # not inside Blender -> we're on the phone
+    bpy = None
+
+
+# ======================= PHONE SIDE (runs in Termux) =======================
+def pick_sensor():
+    """Find the phone's hardware-fused rotation vector (not the game / geomagnetic variants)."""
+    try:
+        out = subprocess.run(["termux-sensor", "-l"], capture_output=True, text=True, timeout=15).stdout
+        data = json.loads(out)
+        names = next((v for v in data.values() if isinstance(v, list)), []) if isinstance(data, dict) else data
+    except Exception:
+        names = []
+    for n in names:
+        low = str(n).lower()
+        if "rotation" in low and "game" not in low and "geomag" not in low:
+            return str(n), True
+    return "accelerometer", False
+
+
+def run_phone_sender():
+    PORT, DELAY = 5005, "30"             # 30 ms between updates (~33 Hz) keeps the UDP buffer clear
+    if not shutil.which("termux-sensor"):
+        sys.exit("termux-sensor not found -> run: pkg install termux-api  (and install the Termux:API app)")
+    last_file = os.path.expanduser("~/.arm_last_ip")
+    last = open(last_file).read().strip() if os.path.exists(last_file) else ""
+    ip = sys.argv[1] if len(sys.argv) > 1 else ""
+    while not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip):
+        if ip:
+            print("  that doesn't look like an IPv4 address, try again")
+        prompt = f"Computer IP [{last}]: " if last else "Computer IP (e.g. ): "
+        ip = input(prompt).strip() or last
+    with open(last_file, "w") as f:
+        f.write(ip)
+    sensor, is_quat = pick_sensor()
+    print(f"Sensor: {sensor} ({'quaternion x,y,z,w' if is_quat else 'accelerometer fallback'})")
+    print(f"Streaming -> {ip}:{PORT}   (Ctrl+C to stop)")
+
+    subprocess.run(["termux-wake-lock"], check=False)        # stop Android sleeping the CPU / Wi-Fi
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    proc = subprocess.Popen(["termux-sensor", "-s", sensor, "-d", DELAY],
+                            stdout=subprocess.PIPE, text=True)
+    dec, buf, n = json.JSONDecoder(), "", 0
+    try:
+        for line in proc.stdout:                             # stream of JSON objects
+            buf += line
+            while True:
+                buf = buf.lstrip()
+                if not buf:
+                    break
+                try:
+                    obj, end = dec.raw_decode(buf)
+                except ValueError:
+                    break                                    # object not complete yet
+                buf = buf[end:]
+                for name, d in obj.items():
+                    v = d.get("values") if isinstance(d, dict) else None
+                    if not v or len(v) < 3:
+                        continue
+                    if is_quat:
+                        x, y, z = v[0], v[1], v[2]
+                        w = math.sqrt(max(0.0, 1.0 - x * x - y * y - z * z))
+                        msg = f"{x:.5f},{y:.5f},{z:.5f},{w:.5f}"
+                    else:
+                        msg = f"{v[0]},{v[1]},{v[2]}"
+                    sock.sendto(msg.encode(), (ip, PORT))
+                    n += 1
+                    if n % 100 == 1:
+                        print(f"sent {n}  {msg}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+        subprocess.run(["termux-sensor", "-c"], check=False)
+        subprocess.run(["termux-wake-unlock"], check=False)
+
+
+if bpy is None:
+    run_phone_sender()
+    raise SystemExit
+
+
+# ======================= COMPUTER SIDE (runs in Blender) ===================
+import bpy, bmesh, math, socket, threading, time, json, re, struct
+from mathutils import Vector, Matrix, Quaternion
+
+# ============================ SETTINGS ====================================
+UDP_PORT      = 5005
+INPUT_MODE    = "auto"    # "auto": 4+ numbers = quaternion x,y,z,w (rotation vector), 3 = accelerometer, 2 = roll,pitch
+                          # or force one of: "quat", "accel", "angles"
+                          # "angles": packet already contains roll & pitch (see ARG_* below)
+UNITS         = "deg"     # "angles" mode only: incoming units, "deg" or "rad"
+ARG_ROLL      = 0         # index of roll  among the numbers in a packet
+ARG_PITCH     = 1         # index of pitch among the numbers in a packet
+SIGN_ROLL     = 1         # flip to -1 if the arm leans the wrong way left/right
+SIGN_PITCH    = 1         # flip to -1 if the arm leans the wrong way fwd/back
+ADDRESS_FILTER = ""       # OSC only: e.g. "gyro" -> ignore addresses not containing it
+GAIN          = 3.0       # arm bend (deg) per degree of phone tilt
+MAX_BEND      = 90.0      # total arm bend limit (deg)
+SMOOTH        = 0.25      # low-pass for accel/angles input, 0..1 (higher = snappier)
+QUAT_SLERP    = 0.20      # quaternion input: slerp blend per update, 0.15-0.25 (higher = snappier)
+DEADBAND      = 1.0       # deg of tilt ignored around neutral, stops idle jitter
+HZ            = 60        # update rate
+XRAY          = False     # True -> beads drawn as wireframe so you can see the strings inside
+
+# --- arm geometry (metres): same recipe as your dome generator, scaled to a 0.75 m table ---
+N_BEADS   = 5             # number of domes
+BASE_R    = 0.0533        # radius of dome 0 (the base)      (your 0.60)
+UPPER_R   = 0.040         # radius of every dome above it    (your 0.45)
+OVERLAP   = 0.35          # OVERLAP_RATIO
+CUT       = 0.25          # CUT_RATIO: bottom of each sphere is removed below z = -(1-2*CUT)*r
+EYELET_OFFSET = 0.85      # tendon radius as a fraction of UPPER_R
+STRAW_R, STRAW_H = 0.003, 0.011
+CAP_R, CAP_H = 0.028, 0.045   # black cylinder on top
+TABLE_SIZE, TABLE_TOP, TABLE_T = (1.2, 0.7), 0.75, 0.04
+PLATE_T   = 0.008
+PULLEY_R  = 0.018
+SERVO_DIST = 0.12         # servo shaft distance from arm axis
+SERVO_Z   = 0.60          # servo shaft height
+SERVO_LIMIT_DEG = 170.0    # servo travel each way from centre
+# ==========================================================================
+
+TENDON_R = EYELET_OFFSET * UPPER_R
+RADII    = [BASE_R] + [UPPER_R] * (N_BEADS - 1)
+PITCHES  = [2 * r * (1 - OVERLAP) for r in RADII]      # centre-to-centre, as in your script
+Z0       = TABLE_TOP + PLATE_T + (1 - 2 * CUT) * BASE_R  # base dome rim rests on the plate
+CAP_BASE = math.sqrt(UPPER_R ** 2 - CAP_R ** 2) - 0.002 # cap sits on the top dome's surface
+PHI_MAX = min(MAX_BEND, math.degrees(math.radians(SERVO_LIMIT_DEG) * PULLEY_R / TENDON_R))
+ALPHAS  = [math.radians(a) for a in (0, 90, 180, 270)]
+BASE_Z  = TABLE_TOP + PLATE_T
+COLORS  = [(0.9, 0.1, 0.1, 1), (0.1, 0.3, 0.95, 1), (0.1, 0.75, 0.2, 1), (0.95, 0.75, 0.1, 1)]
+
+STATE = dict(stop=False, running=False, demo=False, raw=None, off=None, quat=None, qs=None, last_msg="no data yet",
+             last_t=0.0, vx=0.0, vy=0.0, theta=0.0, phi=0.0, servo=[0.0] * 4)
+
+# ---- stop anything left over from a previous Run Script ----
+_ns = bpy.app.driver_namespace
+if "arm_stop" in _ns:
+    try:
+        _ns["arm_stop"]()
+    except Exception as e:
+        print("old stop failed:", e)
+
+# ============================ PHONE INPUT =================================
+def _osc_pad(n):
+    return (n + 4) & ~3
+
+def parse_osc(data, out):
+    if data.startswith(b"#bundle"):
+        i = 16
+        while i + 4 <= len(data):
+            size = struct.unpack(">i", data[i:i + 4])[0]
+            parse_osc(data[i + 4:i + 4 + size], out)
+            i += 4 + size
+        return
+    end = data.find(b"\0")
+    addr = data[:end].decode(errors="ignore")
+    i = _osc_pad(end)
+    if i >= len(data) or data[i:i + 1] != b",":
+        return
+    tend = data.find(b"\0", i)
+    tags = data[i + 1:tend].decode(errors="ignore")
+    i += _osc_pad(tend - i)
+    vals = []
+    for t in tags:
+        if t == "f":
+            vals.append(struct.unpack(">f", data[i:i + 4])[0]); i += 4
+        elif t == "i":
+            vals.append(float(struct.unpack(">i", data[i:i + 4])[0])); i += 4
+        elif t == "d":
+            vals.append(struct.unpack(">d", data[i:i + 8])[0]); i += 8
+        elif t in "sS":
+            e = data.find(b"\0", i); i += _osc_pad(e - i)
+        else:
+            break
+    if ADDRESS_FILTER and ADDRESS_FILTER not in addr:
+        return
+    out.append((addr, vals))
+
+def parse_packet(data):
+    """-> (label, [numbers]) or None.  Handles OSC, JSON and plain text."""
+    if data[:1] == b"/" or data.startswith(b"#bundle"):
+        out = []
+        parse_osc(data, out)
+        return out[-1] if out else None
+    txt = data.decode(errors="ignore").strip()
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict):
+            low = {k.lower(): v for k, v in j.items()}
+            if "roll" in low and "pitch" in low:
+                return ("json", [float(low["roll"]), float(low["pitch"])])
+            nums = [float(v) for v in low.values() if isinstance(v, (int, float))]
+            return ("json", nums)
+        if isinstance(j, list):
+            return ("json", [float(v) for v in j if isinstance(v, (int, float))])
+    except ValueError:
+        pass
+    nums = [float(x) for x in re.findall(r"-?\d+\.?\d*(?:[eE]-?\d+)?", txt)]
+    return ("text", nums) if nums else None
+
+AXIS_BUF = {}
+
+def receiver():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", UDP_PORT))
+    sock.settimeout(0.2)
+    while not STATE["stop"]:
+        try:
+            data, _ = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            res = parse_packet(data)
+            if not res:
+                continue
+            label, nums = res
+            m = re.match(r"^(.*)/([xyz])$", label)
+            if m and len(nums) == 1:                 # some apps send one OSC message per axis
+                buf = AXIS_BUF.setdefault(m.group(1), {})
+                buf[m.group(2)] = nums[0]
+                if len(buf) < 3:
+                    continue
+                nums = [buf["x"], buf["y"], buf["z"]]
+                AXIS_BUF[m.group(1)] = {}
+            mode = INPUT_MODE
+            if mode == "auto":
+                mode = "quat" if len(nums) >= 4 else "accel" if len(nums) == 3 else "angles"
+            if mode == "quat":
+                if len(nums) < 4:
+                    STATE["last_msg"] = f"{label}: quaternion needs x,y,z,w, got {nums}"
+                    continue
+                x, y, z, w = nums[:4]
+                if abs(math.sqrt(x * x + y * y + z * z + w * w) - 1.0) > 0.1:   # 4th value wasn't w
+                    w = math.sqrt(max(0.0, 1.0 - x * x - y * y - z * z))
+                STATE["quat"] = (w, x, y, z)
+                STATE["last_t"] = time.time()
+                STATE["last_msg"] = f"{label[:12]} quat w={w:.2f} x={x:.2f} y={y:.2f} z={z:.2f}"
+                continue
+            if mode == "accel":
+                if len(nums) < 3:
+                    STATE["last_msg"] = f"{label}: need 3 numbers (x,y,z), got {nums}"
+                    continue
+                ax, ay, az = nums[:3]
+                roll = math.degrees(math.atan2(ax, math.hypot(ay, az)))
+                pitch = math.degrees(math.atan2(ay, math.hypot(ax, az)))
+            else:
+                if len(nums) <= max(ARG_ROLL, ARG_PITCH):
+                    STATE["last_msg"] = f"{label}: need >={max(ARG_ROLL, ARG_PITCH)+1} numbers, got {nums}"
+                    continue
+                roll, pitch = nums[ARG_ROLL], nums[ARG_PITCH]
+                if UNITS == "rad":
+                    roll, pitch = math.degrees(roll), math.degrees(pitch)
+            STATE["raw"] = (roll, pitch)
+            STATE["last_t"] = time.time()
+            STATE["last_msg"] = f"{label[:20]}  roll={roll:.0f}  pitch={pitch:.0f}"
+        except Exception as e:
+            STATE["last_msg"] = f"parse error: {e}"
+    sock.close()
+
+# ============================ SCENE BUILD =================================
+def make_mat(name, rgba, metal=0.0, rough=0.5):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = rgba
+    b.inputs["Metallic"].default_value = metal
+    b.inputs["Roughness"].default_value = rough
+    m.diffuse_color = rgba
+    m.metallic, m.roughness = metal, rough
+    return m
+
+def box(name, size, loc, mat, parent=None):
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    o = bpy.context.active_object
+    o.name, o.scale, o.location = name, size, loc
+    o.data.materials.append(mat)
+    if parent:
+        o.parent = parent
+    return o
+
+def cyl(name, r, depth, loc, mat, parent=None, verts=48):
+    bpy.ops.mesh.primitive_cylinder_add(radius=r, depth=depth, vertices=verts)
+    o = bpy.context.active_object
+    o.name, o.location = name, loc
+    o.data.materials.append(mat)
+    if parent:
+        o.parent = parent
+    return o
+
+def frame_from_axes(origin, x, z):
+    x, z = x.normalized(), z.normalized()
+    y = z.cross(x)
+    m = Matrix((x, y, z)).transposed().to_4x4()
+    m.translation = origin
+    return m
+
+def make_dome(name, r, mat):
+    """Sphere with its bottom removed (open shell) - same cut as your create_dome()."""
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=r, segments=48, ring_count=24)
+    o = bpy.context.active_object
+    o.name = name
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    cutoff = -r * (1 - 2 * CUT) + 1e-5 * r
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if all(v.co.z < cutoff for v in f.verts)], context="FACES")
+    bm.to_mesh(o.data)
+    bm.free()
+    o.data.polygons.foreach_set("use_smooth", [True] * len(o.data.polygons))
+    o.data.materials.append(mat)
+    sol = o.modifiers.new("Shell", "SOLIDIFY")
+    sol.thickness, sol.offset = 0.0015, -1
+    return o
+
+OBJ = {}
+
+def build_scene():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+
+    wood = make_mat("wood", (0.55, 0.36, 0.20, 1), 0, 0.6)
+    steel = make_mat("steel", (0.95, 0.95, 0.95, 1), 0.0, 0.3)
+    bead_m = make_mat("bead", (0.95, 0.95, 0.95, 1), 0.0, 0.3)
+    black = make_mat("black", (0.02, 0.02, 0.02, 1), 0, 0.4)
+    white = make_mat("white", (0.9, 0.9, 0.9, 1), 0, 0.4)
+    red = make_mat("marker", (1, 0.1, 0.1, 1), 0, 0.4)
+
+    # ---- table ----
+    box("TableTop", (TABLE_SIZE[0], TABLE_SIZE[1], TABLE_T), (0, 0, TABLE_TOP - TABLE_T / 2), wood)
+    lx, ly = TABLE_SIZE[0] / 2 - 0.05, TABLE_SIZE[1] / 2 - 0.05
+    leg_h = TABLE_TOP - TABLE_T
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            box("Leg", (0.06, 0.06, leg_h), (sx * lx, sy * ly, leg_h / 2), wood)
+    for sy in (-1, 1):
+        box("RailX", (2 * lx, 0.04, 0.04), (0, sy * ly, 0.25), wood)
+    for sx in (-1, 1):
+        box("RailY", (0.04, 2 * ly, 0.04), (sx * lx, 0, 0.25), wood)
+
+    # ---- base plate + beads + cap ----
+    box("BasePlate", (0.14, 0.14, PLATE_T), (0, 0, TABLE_TOP + PLATE_T / 2), steel)
+    OBJ["beads"] = []
+    for i in range(N_BEADS):
+        b = make_dome(f"Dome{i}", RADII[i], bead_m)
+        if XRAY:
+            b.display_type = "WIRE"
+        for k, a_ in enumerate(ALPHAS):          # tendon eyelet 'straws', fixed to the dome
+            cyl(f"Eyelet{i}_{k}", STRAW_R, STRAW_H,
+                (TENDON_R * math.cos(a_), TENDON_R * math.sin(a_), 0), black, b, 16)
+        OBJ["beads"].append(b)
+    OBJ["cap"] = cyl("Cap", CAP_R, CAP_H, (0, 0, 0), black)
+    bpy.context.view_layer.objects.active = OBJ["cap"]
+    bpy.ops.object.shade_smooth()
+
+    # ---- strings (poly curves) ----
+    OBJ["strings"] = []
+    for i in range(4):
+        cu = bpy.data.curves.new(f"String{i}", "CURVE")
+        cu.dimensions = "3D"
+        cu.bevel_depth = 0.0016
+        cu.bevel_resolution = 2
+        sp = cu.splines.new("POLY")
+        sp.points.add(N_BEADS + 3 - 1)           # pulley, hole_bot, hole_top, N guides (last guide = knot on top dome)
+        o = bpy.data.objects.new(f"String{i}", cu)
+        bpy.context.collection.objects.link(o)
+        o.data.materials.append(make_mat(f"string{i}", COLORS[i], 0, 0.5))
+        OBJ["strings"].append(o)
+
+    # ---- servos ----
+    OBJ["servos"] = []
+    for i, a in enumerate(ALPHAS):
+        rhat = Vector((math.cos(a), math.sin(a), 0))
+        tang = Vector((-math.sin(a), math.cos(a), 0))
+        C = rhat * SERVO_DIST + Vector((0, 0, SERVO_Z))
+        fr = bpy.data.objects.new(f"ServoFrame{i}", None)
+        bpy.context.collection.objects.link(fr)
+        fr.matrix_world = frame_from_axes(C, -rhat, tang)   # local x = inward, z = shaft, y = up
+        # static servo body + bracket hanging from the table
+        box(f"ServoBody{i}", (0.020, 0.040, 0.038), (0, -0.010, -0.004 - 0.019), black, fr)
+        bracket_h = (TABLE_TOP - TABLE_T) - SERVO_Z - 0.010
+        box(f"Bracket{i}", (0.008, bracket_h, 0.038), (0, 0.010 + bracket_h / 2, -0.004 - 0.019), steel, fr)
+        # rotating part
+        pv = bpy.data.objects.new(f"ServoPivot{i}", None)
+        bpy.context.collection.objects.link(pv)
+        pv.parent = fr
+        cyl(f"Pulley{i}", PULLEY_R, 0.008, (0, 0, 0), steel, pv, 32)
+        box(f"Horn{i}", (PULLEY_R * 1.9, 0.006, 0.0025), (PULLEY_R * 0.6, 0, 0.0055), white, pv)
+        box(f"Marker{i}", (0.004, 0.004, 0.004), (PULLEY_R, 0, 0.007), red, pv)
+
+        # string leaves the pulley at the tangent point toward the table hole
+        d = TENDON_R
+        H_bot = Vector((d * math.cos(a), d * math.sin(a), TABLE_TOP - TABLE_T))
+        Hl = fr.matrix_world.inverted() @ H_bot
+        a0 = math.atan2(Hl.y, Hl.x)
+        gam = math.acos(PULLEY_R / math.hypot(Hl.x, Hl.y))
+        Pl = Vector((PULLEY_R * math.cos(a0 + gam), PULLEY_R * math.sin(a0 + gam), 0))
+        # sign so that positive 'wind' moves the rim AWAY from the hole (= pulls string in)
+        rho = 1.0 if Vector((0, 0, 1)).cross(Pl).dot(Hl - Pl) < 0 else -1.0
+        OBJ["servos"].append(dict(pivot=pv, rho=rho, P=fr.matrix_world @ Pl, H=H_bot))
+
+    # ---- camera + light + plain world (no background clutter) ----
+    cam_d = bpy.data.cameras.new("Cam")
+    cam = bpy.data.objects.new("Cam", cam_d)
+    bpy.context.collection.objects.link(cam)
+    cam_d.lens = 35
+    cam.location = Vector((1.0, -1.25, 0.82))
+    cam.rotation_euler = (Vector((0, 0, 0.72)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+    bpy.context.scene.camera = cam
+    sun_d = bpy.data.lights.new("Sun", "SUN")
+    sun_d.energy = 2.0
+    sun = bpy.data.objects.new("Sun", sun_d)
+    sun.rotation_euler = (math.radians(50), 0, math.radians(35))
+    bpy.context.collection.objects.link(sun)
+    fill_d = bpy.data.lights.new("Fill", "AREA")
+    fill_d.energy = 25
+    fill_d.size = 1.5
+    fill = bpy.data.objects.new("Fill", fill_d)
+    fill.location = (0.9, -0.9, 0.35)        # lights the servos under the table
+    fill.rotation_euler = (math.radians(80), 0, math.radians(45))
+    bpy.context.collection.objects.link(fill)
+    bpy.context.scene.view_settings.view_transform = "Standard"
+    w = bpy.context.scene.world or bpy.data.worlds.new("World")
+    bpy.context.scene.world = w
+    w.use_nodes = True
+    bg = w.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.86, 0.88, 0.9, 1)
+        bg.inputs["Strength"].default_value = 1.0
+
+    for win in bpy.context.window_manager.windows:
+        for ar in win.screen.areas:
+            if ar.type == "VIEW_3D":
+                ar.spaces[0].shading.type = "SOLID"
+                ar.spaces[0].shading.color_type = "MATERIAL"
+
+# ============================ KINEMATICS ==================================
+def arm_frames(theta, phi):
+    """Dome frames + cap frame for total bend phi (rad) toward azimuth theta.
+    Each dome is a rigid body; the bend is shared equally by the N joints
+    (4 between domes + 1 under the cap)."""
+    beta = phi / N_BEADS
+    axis = Vector((-math.sin(theta), math.cos(theta), 0))
+    Rb = Matrix.Rotation(beta, 4, axis)
+    T = lambda z: Matrix.Translation((0, 0, z))
+    M = T(Z0)                                        # dome 0 stays vertical on the plate
+    F = [M]
+    for i in range(1, N_BEADS):
+        h = PITCHES[i - 1] / 2
+        M = M @ T(h) @ Rb @ T(h)                     # joint half-way between dome centres
+        F.append(M)
+    h = PITCHES[-1] / 2
+    cap = M @ T(h) @ Rb @ T(-h + CAP_BASE + CAP_H / 2)
+    return F, cap
+
+def update_arm(theta, phi):
+    F, cap = arm_frames(theta, phi)
+    for b, m in zip(OBJ["beads"], F):
+        b.matrix_world = m
+    OBJ["cap"].matrix_world = cap
+    servo = []
+    for i, a in enumerate(ALPHAS):
+        d = TENDON_R
+        local = Vector((d * math.cos(a), d * math.sin(a), 0))
+        pts = [OBJ["servos"][i]["P"], OBJ["servos"][i]["H"],
+               Vector((local.x, local.y, TABLE_TOP))]
+        pts += [m @ local for m in F]
+        spl = OBJ["strings"][i].data.splines[0]
+        for p, co in zip(spl.points, pts):
+            p.co = (co.x, co.y, co.z, 1.0)
+        wind = d * phi * math.cos(theta - a) / PULLEY_R     # rad; + = pull string in
+        OBJ["servos"][i]["pivot"].rotation_euler.z = OBJ["servos"][i]["rho"] * wind
+        servo.append(math.degrees(wind))
+    STATE["servo"] = servo
+
+# ============================ LIVE LOOP ===================================
+def _wrap(d):
+    return (d + 180.0) % 360.0 - 180.0
+
+def tick():
+    S = STATE
+    if S["stop"]:
+        return None
+    now = time.time()
+    if S["quat"] is not None:                                # fused phone orientation -> slerp -> tilt
+        qt = Quaternion(S["quat"])
+        if S["qs"] is None:
+            S["qs"] = qt.copy()
+        if S["qs"].dot(qt) < 0:
+            qt.negate()                                      # q and -q are the same rotation
+        S["qs"] = S["qs"].slerp(qt, QUAT_SLERP)
+        u = S["qs"].inverted() @ Vector((0, 0, 1))           # world 'up' seen from the phone = gravity direction
+        S["raw"] = (math.degrees(math.atan2(u.x, math.hypot(u.y, u.z))),
+                    math.degrees(math.atan2(u.y, math.hypot(u.x, u.z))))
+    if S["demo"]:
+        tx, ty = 40 * math.cos(now * 0.9), 40 * math.sin(now * 0.9) * math.cos(now * 0.23)
+    elif S["raw"] is not None:
+        if S["off"] is None:
+            S["off"] = S["raw"]                              # auto-zero on first packet
+        tx = _wrap(S["raw"][0] - S["off"][0]) * SIGN_ROLL
+        ty = _wrap(S["raw"][1] - S["off"][1]) * SIGN_PITCH
+        m = math.hypot(tx, ty)
+        if m < DEADBAND:
+            tx = ty = 0.0
+        else:
+            tx, ty = tx * (m - DEADBAND) / m, ty * (m - DEADBAND) / m
+    else:
+        tx = ty = 0.0
+    k = 1.0 if S["quat"] is not None else SMOOTH             # quaternion path is already slerp-smoothed
+    S["vx"] += k * (tx * GAIN - S["vx"])
+    S["vy"] += k * (ty * GAIN - S["vy"])
+    phi = math.hypot(S["vx"], S["vy"])
+    if phi > PHI_MAX:
+        S["vx"] *= PHI_MAX / phi
+        S["vy"] *= PHI_MAX / phi
+        phi = PHI_MAX
+    if phi > 1e-3:
+        S["theta"] = math.atan2(S["vy"], S["vx"])
+    S["phi"] = phi
+    update_arm(S["theta"], math.radians(phi))
+    for win in bpy.context.window_manager.windows:
+        for ar in win.screen.areas:
+            if ar.type == "VIEW_3D":
+                ar.tag_redraw()
+    return 1.0 / HZ
+
+# ============================ UI PANEL ====================================
+class ARM_OT_zero(bpy.types.Operator):
+    bl_idname, bl_label = "arm.zero", "Zero (hold phone in neutral pose)"
+    def execute(self, ctx):
+        STATE["off"] = STATE["raw"]
+        return {"FINISHED"}
+
+class ARM_OT_demo(bpy.types.Operator):
+    bl_idname, bl_label = "arm.demo", "Demo on/off (no phone needed)"
+    def execute(self, ctx):
+        STATE["demo"] = not STATE["demo"]
+        return {"FINISHED"}
+
+class ARM_PT_panel(bpy.types.Panel):
+    bl_label, bl_idname = "Continuum arm", "ARM_PT_panel"
+    bl_space_type, bl_region_type, bl_category = "VIEW_3D", "UI", "Arm"
+    def draw(self, ctx):
+        c = self.layout.column()
+        c.operator("arm.zero")
+        c.operator("arm.demo", depress=STATE["demo"])
+        age = time.time() - STATE["last_t"] if STATE["last_t"] else None
+        c.label(text=f"UDP :{UDP_PORT}  " + ("live" if age is not None and age < 1 else "waiting"))
+        c.label(text=STATE["last_msg"])
+        c.label(text=f"bend {STATE['phi']:.1f} deg   dir {math.degrees(STATE['theta']):.0f} deg")
+        for i, s in enumerate(STATE["servo"]):
+            c.label(text=f"servo {i}: {s:+.0f} deg  (cmd {90 + s:.0f})")
+
+CLASSES = (ARM_OT_zero, ARM_OT_demo, ARM_PT_panel)
+
+def arm_stop():
+    STATE["stop"] = True
+    if bpy.app.timers.is_registered(tick):
+        bpy.app.timers.unregister(tick)
+    for c in CLASSES:
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass
+
+def start_live():
+    STATE["stop"] = False
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    threading.Thread(target=receiver, daemon=True).start()
+    bpy.app.timers.register(tick, first_interval=0.1)
+    _ns["arm_stop"] = arm_stop
+    print(f"[arm] listening on UDP {UDP_PORT}.  Max bend {PHI_MAX:.0f} deg (servo limit).")
+
+build_scene()
+update_arm(0.0, 0.0)
+if not bpy.app.background:
+    start_live()
+
