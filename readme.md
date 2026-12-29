@@ -1,4 +1,4 @@
-CONTINUUM ARMBOT
+CONTINUUM ARMBOT/built_for_hardware hackathon 
 
 Multi-Mode Tendon-Driven Continuum Robotic Arm
 
